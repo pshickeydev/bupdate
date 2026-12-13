@@ -630,6 +630,49 @@ func TestExtractRejectsOversizedEntry(t *testing.T) {
 	}
 }
 
+func TestPruneNeverDeletesFilesJSONAssets(t *testing.T) {
+	// A core whose files.json declares a fixed-filename BIOS asset that the
+	// release zip does not ship. Prune must not list or delete it, while a
+	// genuinely stale file is still a candidate.
+	env := newTestEnv(t, "Tester.Core", "1.0.0", "", map[string][]byte{
+		"files.json": []byte(`{"files":[
+			{"id":0,"label":"ROM","user_selected":true,"extensions":["rom"]},
+			{"id":1,"label":"BIOS","filename":"bios.bin","exact_size":"0x100"}
+		]}`),
+		"bios.bin": bytes.Repeat([]byte("B"), 0x100),
+	})
+	if res := env.installer.Install(env.core, false); res.Action != "installed" {
+		t.Fatalf("install: %q (%s)", res.Action, res.Details)
+	}
+	coreDir := filepath.Join(env.card.CoresDir(), "Tester.Core")
+	stale := filepath.Join(coreDir, "old_stale.bin")
+	if err := os.WriteFile(stale, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// New release ships neither bios.bin nor old_stale.bin.
+	newZip := makeCoreZip(t, "Tester.Core", "2.0.0", "", map[string][]byte{
+		"core.json": []byte(`{"metadata":{"id":"Tester.Core","name":"n","author":"a","version":"2.0.0"}}`),
+	})
+	env.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(newZip)
+	})
+	env.core.Latest.Version = "2.0.0"
+	env.core.Latest.AssetSHA256 = sha256hex(newZip)
+
+	removed, err := env.installer.Prune(env.core, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only the genuinely stale file is a candidate; bios.bin is protected.
+	if len(removed) != 1 || removed[0] != "old_stale.bin" {
+		t.Errorf("removed = %v, want [old_stale.bin]", removed)
+	}
+	if _, err := os.Stat(filepath.Join(coreDir, "bios.bin")); err != nil {
+		t.Errorf("files.json-declared BIOS was deleted: %v", err)
+	}
+}
+
 func TestPruneDryRunDeletesNothing(t *testing.T) {
 	// Install a core, then plant a stale file the new release does not ship.
 	env := newTestEnv(t, "Tester.Core", "1.0.0", "", nil)

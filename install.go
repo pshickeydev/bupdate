@@ -424,9 +424,36 @@ func copyDir(src, dst string) error {
 	})
 }
 
+// filesJSONFilenames returns the set of fixed `filename` entries declared in a
+// core dir's files.json (slash-separated, relative to the core dir). These are
+// required core assets — BIOS, boot ROMs, save files — that the release zip
+// does not ship, so prune must never treat them as stale.
+func (in *Installer) filesJSONFilenames(coreDir string) map[string]bool {
+	out := map[string]bool{}
+	data, err := os.ReadFile(filepath.Join(coreDir, "files.json"))
+	if err != nil {
+		return out // no files.json -> nothing declared, nothing protected
+	}
+	var doc struct {
+		Files []struct {
+			Filename string `json:"filename"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return out
+	}
+	for _, f := range doc.Files {
+		if f.Filename != "" {
+			out[filepath.ToSlash(filepath.Clean(f.Filename))] = true
+		}
+	}
+	return out
+}
+
 // Prune removes files in a core dir that are not present in the core's current
-// release zip. It lists what would be removed and requires confirmation
-// unless yes is true.
+// release zip. Files declared in files.json with a fixed filename (required
+// core assets such as BIOS) are never removed. It lists what would be removed
+// and requires confirmation unless yes is true.
 func (in *Installer) Prune(core *Core, yes bool) ([]string, error) {
 	if err := SafeCoreID(core.ID); err != nil {
 		return nil, err
@@ -477,9 +504,20 @@ func (in *Installer) Prune(core *Core, yes bool) ([]string, error) {
 		return nil, err
 	}
 
+	// Files that files.json declares with a fixed `filename` are required core
+	// assets (BIOS, boot ROMs, save files) that live in the core dir but are
+	// NOT shipped in the release zip. Deleting them would break the core, so
+	// they are never prune candidates. The metadata files themselves
+	// (core.json, files.json, settings.json) are likewise core-owned, not
+	// release assets, and must never be pruned.
+	protected := in.filesJSONFilenames(destDir)
+	for _, m := range []string{"core.json", "files.json", "settings.json"} {
+		protected[m] = true
+	}
+
 	var stale []string
 	for f := range installedFiles {
-		if !releaseFiles[f] {
+		if !releaseFiles[f] && !protected[f] {
 			stale = append(stale, f)
 		}
 	}
