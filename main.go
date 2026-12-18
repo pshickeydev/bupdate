@@ -14,7 +14,7 @@ import (
 const usage = `bupdate - update Game Bub community cores (https://cores.gamebub.net/)
 
 Usage:
-  bupdate [global flags] <verb> [verb flags]
+  bupdate [flags] <verb> [verb flags]
 
 Verbs:
   select                        interactive: pick cores, then install/update them
@@ -253,8 +253,44 @@ var knownVerbs = map[string]bool{
 	"backup": true,
 }
 
+// globalValueFlags takes a separate value token: "-p <v>", "--token <v>", ...
+var globalValueFlags = map[string]bool{
+	"-p": true, "-s": true, "-t": true,
+	"--token": true, "--local": true,
+	"--dir": true, // verb-specific, but harmless to skip pre-verb
+	"-c": true,    // verb-specific; repeatable, takes a value
+}
+
+// globalBoolFlags carries no value token.
+var globalBoolFlags = map[string]bool{
+	"-y": true, "--yes": true, "-q": true, "--quiet": true,
+	"--dry-run": true, "--refresh": true, "--offline": true,
+	"--install-new": true, "--all": true, "--purge-data": true,
+	"--cores": true,
+}
+
+// isGlobalValueFlag reports whether a flag is a global value-taking flag.
+// The bool result is `ok`; the bool result's false case also carries the
+// "consume the next token" signal:
+//   - exact form ("-p"):        (true, true)  — consume the next token
+//   - attached form ("-p=v"):   (false, true) — attached value, don't consume
+//   - not a global value flag:  (false, false)
+func isGlobalValueFlag(a string) (takesValue, ok bool) {
+	if globalValueFlags[a] {
+		return true, true
+	}
+	for _, prefix := range []string{"-p=", "-s=", "-t=", "--token=", "--local=", "--dir=", "-c="} {
+		if strings.HasPrefix(a, prefix) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
 // splitVerb separates the verb from leading global flags, so both
-// "bupdate -p X list" and "bupdate list -p X" work.
+// "bupdate -p X list" and "bupdate list -p X" work. Verb flags may appear
+// before the verb too (they are global-shaped); verb-specific semantics are
+// applied by the verb's own flag parser after the verb is found.
 func splitVerb(args []string) (verb string, rest []string, hasValueFlag bool) {
 	i := 0
 	for ; i < len(args); i++ {
@@ -265,24 +301,17 @@ func splitVerb(args []string) (verb string, rest []string, hasValueFlag bool) {
 		if a == "version" || a == "--version" || a == "-v" || a == "help" || a == "--help" || a == "-h" {
 			return a, nil, hasValueFlag
 		}
-		// Global flags that take a value: skip the value token too (unless
-		// the value is attached with '=').
-		if a == "-p" || a == "-s" || a == "-t" || a == "--token" || a == "--local" {
+		if takesValue, ok := isGlobalValueFlag(a); ok {
 			hasValueFlag = true
-			i++
+			// "-p <v>" consumes the next token; "-p=<v>" does not.
+			if takesValue {
+				i++
+			}
 			continue
 		}
-		if strings.HasPrefix(a, "-p=") || strings.HasPrefix(a, "-s=") || strings.HasPrefix(a, "-t=") ||
-			strings.HasPrefix(a, "--token=") || strings.HasPrefix(a, "--local=") {
+		if globalBoolFlags[a] {
 			continue
 		}
-		// Boolean globals: keep scanning for the verb.
-		switch a {
-		case "-y", "--yes", "-q", "--quiet", "--dry-run", "--refresh", "--offline",
-			"--install-new", "--all", "--purge-data":
-			continue
-		}
-		// Unknown flag-looking token: stop scanning, let the verb parser error.
 		if strings.HasPrefix(a, "-") {
 			break
 		}
@@ -346,6 +375,13 @@ func run(verb string, args []string) {
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
+	// Verbs take no positional arguments; anything left after flag parsing is
+	// a usage error, not a silently-ignored typo.
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unexpected positional argument(s): %s\n\n", strings.Join(fs.Args(), " "))
+		fmt.Print(usage)
+		os.Exit(2)
+	}
 
 	// list/select tolerate a missing card at env-build time (select fails
 	// below if the card is required and absent); other verbs require one.
@@ -359,8 +395,19 @@ func run(verb string, args []string) {
 	if err != nil {
 		fatal(err)
 	}
+	// Clean up the staging temp dir on every exit path — including the
+	// fatalf calls inside the verbs — not just the success path. os.Exit
+	// skips deferred functions, so the cleanup is wired through the fatal*
+	// helpers via `setCleanup` plus the explicit success path below.
+	setCleanup(func() {
+		if e != nil && e.installer != nil && e.installer.TmpDir != "" {
+			os.RemoveAll(e.installer.TmpDir)
+		}
+	})
+	defer clearCleanup()
+
 	if verb == "select" && e.card == nil {
-		fatalf("select requires a card path (-p or card_path in settings)")
+		fatal(fmt.Errorf("select requires a card path (-p or card_path in settings)"))
 	}
 	var code int
 	switch verb {
@@ -383,16 +430,31 @@ func run(verb string, args []string) {
 	case "backup":
 		code = cmdBackup(e, backupDir, backupCores)
 	}
-	// os.Exit skips deferred functions, so clean up explicitly.
-	if e.installer != nil {
+	clearCleanup()
+	if e != nil && e.installer != nil && e.installer.TmpDir != "" {
 		os.RemoveAll(e.installer.TmpDir)
 	}
 	os.Exit(code)
 }
 
-func fatal(err error) {
+// cleanupHook is called by the fatal* helpers before os.Exit. Set by run(),
+// cleared on the success path. A plain package-level callback keeps the exit
+// semantics simple: verbs use fatalf/fatal and nothing else can exit 1.
+var cleanupHook func()
+
+func setCleanup(fn func()) { cleanupHook = fn }
+func clearCleanup()       { cleanupHook = nil }
+
+func fatalExit(err error) {
+	if cleanupHook != nil {
+		cleanupHook()
+	}
 	fmt.Fprintf(os.Stderr, "error: %v\n", err)
 	os.Exit(1)
+}
+
+func fatal(err error) {
+	fatalExit(err)
 }
 
 func fatalf(format string, args ...any) {
@@ -472,11 +534,8 @@ func cmdSelect(e *env) int {
 	fmt.Println()
 	fmt.Print("Choose cores by number (e.g. 1,3,5; 'a' for all; Enter to cancel): ")
 
-	var line string
-	if _, err := fmt.Scanln(&line); err != nil {
-		fmt.Println("\ncancelled")
-		return 0
-	}
+	lr := newLineReader(os.Stdin)
+	line := lr.read()
 	line = strings.TrimSpace(line)
 	if line == "" {
 		fmt.Println("cancelled")
@@ -509,8 +568,8 @@ func cmdSelect(e *env) int {
 
 	if !e.g.yes {
 		fmt.Printf("\nSelected %d core(s). Proceed? [Y/n] ", len(selected))
-		var confirm string
-		if _, err := fmt.Scanln(&confirm); err != nil {
+		confirm := lr.read()
+		if strings.TrimSpace(confirm) == "" {
 			// EOF or read error: treat as cancel, never proceed silently.
 			fmt.Println("\ncancelled (no confirmation)")
 			return 0
@@ -574,6 +633,11 @@ func cmdList(e *env) int {
 			if rec, ok := e.settings.Installed[c.ID]; ok && rec.Version != "" && ic.Version != "" && rec.Version != ic.Version {
 				status = fmt.Sprintf("%s (record says %s)", status, rec.Version)
 			}
+			if cs := e.settings.CoreState(c.ID); cs.Skip {
+				status = fmt.Sprintf("%s (skip)", status)
+			} else if cs.PinnedVersion != "" {
+				status = fmt.Sprintf("%s (pinned %s)", status, cs.PinnedVersion)
+			}
 		}
 		name := c.Name
 		if runes := []rune(name); len(runes) > 30 {
@@ -616,8 +680,19 @@ func cmdCheck(e *env) int {
 			continue
 		}
 		if CompareVersions(ic.Version, c.Latest.Version) < 0 {
-			fmt.Printf("%s: %s -> %s\n", c.ID, ic.Version, c.Latest.Version)
-			outdated++
+			note := ""
+			if cs := e.settings.CoreState(c.ID); cs.Skip {
+				note = " (skipped)"
+			} else if cs.PinnedVersion != "" {
+				note = fmt.Sprintf(" (pinned at %s)", cs.PinnedVersion)
+			}
+			if note == "" {
+				fmt.Printf("%s: %s -> %s\n", c.ID, ic.Version, c.Latest.Version)
+				outdated++
+			} else {
+				// Pinned/skipped cores are not actionable; report, don't count.
+				fmt.Printf("%s: %s -> %s%s (not actionable)\n", c.ID, ic.Version, c.Latest.Version, note)
+			}
 		}
 	}
 	if orphans := orphanCores(e, installed); len(orphans) > 0 {
@@ -813,6 +888,34 @@ func cmdValidate(e *env) int {
 	return 1
 }
 
+// cardDir returns the card's absolute path (empty if unavailable).
+func cardDir(e *env) string {
+	if e == nil || e.card == nil {
+		return ""
+	}
+	return e.card.Path
+}
+
+// isPathInside reports whether target is inside root (or equals it).
+func isPathInside(root, target string) bool {
+	if root == "" || target == "" {
+		return false
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	targetAbs, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(rootAbs, targetAbs)
+	if err != nil {
+		return false
+	}
+	return rel == "." || !strings.HasPrefix(rel, "..")
+}
+
 func cmdBackup(e *env, dir string, withCores bool) int {
 	if dir == "" {
 		dir = e.settings.BackupDir
@@ -822,10 +925,18 @@ func cmdBackup(e *env, dir string, withCores bool) int {
 	}
 	stamp := strings.ReplaceAll(time.Now().UTC().Format("2006-01-02T150405Z"), ":", "")
 	out := filepath.Join(dir, fmt.Sprintf("gamebub-backup-%s.zip", stamp))
+	// Refuse to write the archive onto the card itself: the walk would
+	// include the growing archive, and the card is the thing being backed up.
 	if e.g.dryRun {
 		// Print before creating anything: dry-run must have no side effects.
+		if isPathInside(cardDir(e), out) {
+			fmt.Fprintf(os.Stderr, "note: target %s is inside the card (not actually written)\n", out)
+		}
 		fmt.Printf("[dry-run] would back up %s to %s\n", e.card.Path, out)
 		return 0
+	}
+	if isPathInside(cardDir(e), out) {
+		fatalf("backup target %s is inside the card; choose a --dir outside the card", out)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		fatal(err)

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -27,34 +29,31 @@ type InventorySource struct {
 	Refresh     bool   // ignore cache TTL
 }
 
+// cacheDir returns the directory used for the fetched-inventory cache.
+func (s InventorySource) cacheDir() (string, error) {
+	if s.CacheDir != "" {
+		return s.CacheDir, nil
+	}
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("cache dir: %w", err)
+	}
+	return filepath.Join(base, "bupdate"), nil
+}
+
 // cachePath returns the cache file path without creating anything.
 func (s InventorySource) cachePath() (string, error) {
-	dir := s.CacheDir
-	if dir == "" {
-		base, err := os.UserCacheDir()
-		if err != nil {
-			return "", fmt.Errorf("cache dir: %w", err)
-		}
-		dir = filepath.Join(base, "bupdate")
+	dir, err := s.cacheDir()
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(dir, "cores.json"), nil
 }
 
 // ensureCacheDir creates the cache directory, only when a fetch will write to
 // it (dry-run/offline/--local must not mutate the host cache).
-func (s InventorySource) ensureCacheDir() error {
-	dir := filepath.Dir(s.cacheDirPath())
-	return os.MkdirAll(dir, 0o755)
-}
-
-func (s InventorySource) cacheDirPath() string {
-	dir := s.CacheDir
-	if dir == "" {
-		if base, err := os.UserCacheDir(); err == nil {
-			dir = filepath.Join(base, "bupdate")
-		}
-	}
-	return dir
+func (s InventorySource) ensureCacheDir(path string) error {
+	return os.MkdirAll(filepath.Dir(path), 0o755)
 }
 
 // Load returns the parsed inventory.
@@ -112,10 +111,28 @@ func (s InventorySource) Load() (*Inventory, error) {
 	}
 	// Best-effort cache write; only create the cache dir when actually
 	// fetching (offline/dry-run/--local leave the host cache untouched).
-	if err := s.ensureCacheDir(); err == nil {
+	if err := s.ensureCacheDir(cachePath); err == nil {
 		_ = os.WriteFile(cachePath, data, 0o644)
 	}
 	return inv, nil
+}
+
+// isGitHubAPI reports whether rawURL points at the GitHub REST API. Only
+// these hosts receive the bearer token — downloads and the default inventory
+// host get the request without auth.
+func isGitHubAPI(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "https" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	return host == "api.github.com" || strings.HasSuffix(host, ".api.github.com")
 }
 
 func (s InventorySource) fetch(url string) ([]byte, error) {
@@ -123,7 +140,10 @@ func (s InventorySource) fetch(url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.GitHubToken != "" {
+	// A GitHub PAT must never leave this machine except to the GitHub API.
+	// Inventory is fetched from cores.gamebub.net (plain HTTPS), where no
+	// token is needed; attaching it would leak it to whatever host answers.
+	if s.GitHubToken != "" && isGitHubAPI(url) {
 		req.Header.Set("Authorization", "Bearer "+s.GitHubToken)
 	}
 	client := &http.Client{Timeout: 60 * time.Second}

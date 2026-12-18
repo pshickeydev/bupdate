@@ -31,8 +31,11 @@ No runtime dependencies — one static binary.
 ## Usage
 
 ```
-bupdate [global flags] <verb> [verb flags]
+bupdate [flags] <verb> [verb flags]
 ```
+
+Flags may appear before or after the verb. Verbs take no positional
+arguments — a trailing positional is a usage error.
 
 ### Verbs
 
@@ -40,13 +43,13 @@ bupdate [global flags] <verb> [verb flags]
 |------|--------------|
 | `select` | Interactive picker: lists cores with install status, you choose by number (`1,3,5` or `a` for all), then installs/updates the selection. Requires a terminal. |
 | `list` | All directory cores with installed/latest versions and status. Works without a card. Reports cores on the card that the directory no longer lists (left alone; remove with `uninstall`). |
-| `check` | Report outdated installed cores only; writes nothing. |
+| `check` | Report outdated installed cores only; writes nothing. Pinned/skipped cores are reported but not counted as actionable. |
 | `update [-c id]` | Update installed cores (or one). Skips pins and `skip` entries. |
 | `install -c id` | Install cores not yet on the card (repeatable). |
 | `uninstall -c id [--purge-data]` | Remove a core dir; `--purge-data` also removes `settings/<id>.json`. |
 | `prune -c id \| --all [--yes]` | Remove files in a core dir that aren't in its current release (stale bitstreams). Lists first, confirms unless `-y`. |
 | `validate` | Check installed cores for missing/invalid `core.json` or bitstreams. |
-| `backup [--dir p] [--cores]` | Zip the card's `settings/` (add `--cores` for core dirs) off-card. |
+| `backup [--dir p] [--cores]` | Zip the card's non-core data (`settings/` and other card-root files) off-card. `--cores` additionally includes the `cores/` subtree. Refuses to write the archive onto the card itself. |
 | `version` | Print version. |
 
 ### Global flags
@@ -58,7 +61,7 @@ bupdate [global flags] <verb> [verb flags]
 | `-t <target>` | Hardware target filter (default `gamebub_rev4`; use `gamebub_rev2` for the vertical DIY unit). |
 | `--refresh` | Ignore the inventory cache and re-fetch. |
 | `--offline` | Use the cached inventory only. |
-| `--token <tok>` | GitHub token for the inventory fetch (rarely needed). Kept in memory only — never written to a card-local settings file. |
+| `--token <tok>` | GitHub token, used only for the GitHub API (e.g. a future API-backed inventory). Sent nowhere else: inventory fetches and downloads go out without auth. Kept in memory only — never written to a card-local settings file. |
 | `--local <file>` | Use a local `cores.json` instead of fetching. |
 | `-y, --yes` | Assume yes; unattended mode. Non-zero exit if any core failed. |
 | `-q, --quiet` | Minimal output. |
@@ -120,9 +123,11 @@ to the current working directory.
 }
 ```
 
-- `cores.<id>.skip` — never touch this core during `update`.
+- `cores.<id>.skip` — never touch this core during `update`/`prune`. `check`
+  and `list` still report it, but mark it not actionable.
 - `cores.<id>.pinned_version` — stay on this version; `update` skips the core
-  unless the directory's latest matches the pin.
+  unless the directory's latest matches the pin. `check` and `list` still
+  report a pinned core as outdated, marked as pinned.
 
 ## Development
 

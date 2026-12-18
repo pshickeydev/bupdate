@@ -55,6 +55,17 @@ func LoadSettings(path, cardPath string) (*Settings, error) {
 			path = defaultSettingsName
 		}
 	}
+	// An explicit -s pointing at the card's own settings file is the same
+	// file the default would use: treat it as card-local so tokens never
+	// persist there.
+	if !s.onCard && cardPath != "" {
+		cardSettings := filepath.Join(cardPath, defaultSettingsName)
+		// Compare on cleaned paths: "/card/bupdate_settings.json" and
+		// "/card/./bupdate_settings.json" are the same file.
+		if filepath.Clean(path) == filepath.Clean(cardSettings) {
+			s.onCard = true
+		}
+	}
 	s.path = path
 	data, err := os.ReadFile(path)
 	if err != nil {

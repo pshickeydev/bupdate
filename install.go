@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,27 @@ import (
 	"path/filepath"
 	"strings"
 )
+
+// lineReader reads whole lines from f. A single scanner is kept per f so
+// buffered input is not lost between successive reads.
+type lineReader struct {
+	scanner *bufio.Scanner
+}
+
+func newLineReader(f *os.File) *lineReader {
+	s := bufio.NewScanner(f)
+	s.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	return &lineReader{scanner: s}
+}
+
+// read returns one line, trimming the trailing newline. Returns "" on EOF or
+// error (never blocks past the end of input).
+func (lr *lineReader) read() string {
+	if !lr.scanner.Scan() {
+		return ""
+	}
+	return strings.TrimRight(lr.scanner.Text(), "\r\n")
+}
 
 // Installer performs downloads, extraction, and overlay-merge onto a card.
 type Installer struct {
@@ -358,18 +380,25 @@ func overlayMerge(src, dst string) ([]string, error) {
 			}
 		}
 		// Note dst entries not present in src (informational only).
-		if dstEntries, err := os.ReadDir(job.dst); err == nil {
-			for _, e := range dstEntries {
-				if !srcSet[e.Name()] {
-					rel := e.Name()
-					if job.dst != dst {
-						base, err := filepath.Rel(dst, job.dst)
-						if err == nil {
-							rel = filepath.Join(base, e.Name())
-						}
-					}
-					preserved = append(preserved, filepath.ToSlash(rel))
+		dstEntries, err := os.ReadDir(job.dst)
+		if err != nil {
+			// dst may not exist for a fresh install — that's normal.
+			if !os.IsNotExist(err) {
+				return nil, err
+			}
+			continue
+		}
+		for _, e := range dstEntries {
+			if !srcSet[e.Name()] {
+				base, err := filepath.Rel(dst, job.dst)
+				if err != nil {
+					return nil, err
 				}
+				rel := e.Name()
+				if base != "." {
+					rel = filepath.Join(base, e.Name())
+				}
+				preserved = append(preserved, filepath.ToSlash(rel))
 			}
 		}
 	}
@@ -535,8 +564,7 @@ func (in *Installer) Prune(core *Core, yes bool) ([]string, error) {
 	}
 	if !yes {
 		fmt.Print("remove these files? [y/N] ")
-		var answer string
-		fmt.Scanln(&answer)
+		answer := newLineReader(os.Stdin).read()
 		if strings.ToLower(answer) != "y" && strings.ToLower(answer) != "yes" {
 			return nil, nil
 		}

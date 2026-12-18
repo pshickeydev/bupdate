@@ -798,3 +798,134 @@ func TestParseInventorySchema(t *testing.T) {
 		t.Error("expected schema version rejection")
 	}
 }
+
+func TestFetchNeverSendsTokenToNonGitHubHosts(t *testing.T) {
+	// The token is only meaningful for the GitHub API. Sending it to the
+	// default inventory host (or any other host) must not happen.
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Write([]byte(`{"schema_version":1,"default_target":"gamebub_rev4","targets":{},"cores":[{"id":"a.b","name":"x","targets":["gamebub_rev4"],"latest":{"version":"1.0.0"}}]}`))
+	}))
+	defer srv.Close()
+	src := InventorySource{URL: srv.URL, GitHubToken: "ghp_TESTTOKEN123", CacheDir: t.TempDir()}
+	if _, err := src.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth != "" {
+		t.Errorf("token sent to non-GitHub host: %q", gotAuth)
+	}
+}
+
+func TestIsGitHubAPI(t *testing.T) {
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{"https://api.github.com/user", true},
+		{"https://api.github.com", true},
+		{"http://api.github.com/user", false}, // plain http must never be authenticated
+		{"https://evil-api.github.com.attacker.example/user", false},
+		{"https://cores.gamebub.net/cores.json", false},
+		{"https://github.com/owner/repo/releases", false}, // not the API host
+		{"https://api.github.com.evil.example/x", false},
+	}
+	for _, c := range cases {
+		if got := isGitHubAPI(c.url); got != c.want {
+			t.Errorf("isGitHubAPI(%q) = %v, want %v", c.url, got, c.want)
+		}
+	}
+}
+
+func TestExplicitSSettingsOnCardIsCardLocal(t *testing.T) {
+	// An explicit -s pointing at the card's own default settings file must
+	// be treated as card-local: a token in it is stripped and never written
+	// back.
+	cardDir := t.TempDir()
+	cardSettings := filepath.Join(cardDir, "bupdate_settings.json")
+	if err := os.WriteFile(cardSettings, []byte(`{"github_token": "ghp_secret", "card_path": "`+cardDir+`"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadSettings(cardSettings, cardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.GitHubToken != "" {
+		t.Error("token survived load from explicit -s at card path")
+	}
+	if !s.onCard {
+		t.Error("explicit -s at card path should be marked onCard")
+	}
+	// Save must not write the token either.
+	s.GitHubToken = "ghp_secret"
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(cardSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "ghp_secret") {
+		t.Error("token written to card-local settings via explicit -s")
+	}
+}
+
+func TestLineReaderReadsFullLines(t *testing.T) {
+	// fmt.Scanln was replaced by a shared-line-reader: both the selection
+	// line and the confirmation line must be read from the same stream.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	go func() {
+		w.Write([]byte("1 3 5\ny\n"))
+		w.Close()
+	}()
+	lr := newLineReader(r)
+	if got := lr.read(); got != "1 3 5" {
+		t.Errorf("line 1 = %q", got)
+	}
+	if got := lr.read(); got != "y" {
+		t.Errorf("line 2 = %q", got)
+	}
+}
+
+func TestSplitVerbAcceptsVerbFlagsPreVerb(t *testing.T) {
+	// Verb flags may appear before the verb, not just after it.
+	for _, tc := range []struct {
+		args     []string
+		wantVerb string
+	}{
+		{[]string{"-c", "yank.CPS1", "install"}, "install"},
+		{[]string{"--dir", "/tmp/backup", "backup"}, "backup"},
+		{[]string{"--cores", "backup"}, "backup"},
+		{[]string{"--all", "prune"}, "prune"},
+		{[]string{"--install-new", "update"}, "update"},
+		{[]string{"--purge-data", "uninstall", "-c", "yank.CPS1"}, "uninstall"},
+	} {
+		verb, _, _ := splitVerb(tc.args)
+		if verb != tc.wantVerb {
+			t.Errorf("splitVerb(%v) verb = %q, want %q", tc.args, verb, tc.wantVerb)
+		}
+	}
+}
+
+func TestIsPathInside(t *testing.T) {
+	root := t.TempDir()
+	if !isPathInside(root, filepath.Join(root, "gamebub-backup-x.zip")) {
+		t.Error("expected archive path inside card to be detected")
+	}
+	if !isPathInside(root, filepath.Join(root, "sub", "x.zip")) {
+		t.Error("expected nested path inside card to be detected")
+	}
+	if isPathInside(root, filepath.Join(t.TempDir(), "x.zip")) {
+		t.Error("external path must not be reported as inside the card")
+	}
+	if !isPathInside(root, root) {
+		t.Error("root itself should be reported as inside")
+	}
+	if isPathInside("", filepath.Join(t.TempDir(), "x.zip")) {
+		t.Error("empty root must not match")
+	}
+}
