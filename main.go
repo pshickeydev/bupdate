@@ -258,7 +258,7 @@ var globalValueFlags = map[string]bool{
 	"-p": true, "-s": true, "-t": true,
 	"--token": true, "--local": true,
 	"--dir": true, // verb-specific, but harmless to skip pre-verb
-	"-c": true,    // verb-specific; repeatable, takes a value
+	"-c":    true, // verb-specific; repeatable, takes a value
 }
 
 // globalBoolFlags carries no value token.
@@ -443,7 +443,7 @@ func run(verb string, args []string) {
 var cleanupHook func()
 
 func setCleanup(fn func()) { cleanupHook = fn }
-func clearCleanup()       { cleanupHook = nil }
+func clearCleanup()        { cleanupHook = nil }
 
 func fatalExit(err error) {
 	if cleanupHook != nil {
@@ -567,14 +567,11 @@ func cmdSelect(e *env) int {
 	}
 
 	if !e.g.yes {
-		fmt.Printf("\nSelected %d core(s). Proceed? [Y/n] ", len(selected))
-		confirm := lr.read()
-		if strings.TrimSpace(confirm) == "" {
-			// EOF or read error: treat as cancel, never proceed silently.
-			fmt.Println("\ncancelled (no confirmation)")
-			return 0
-		}
-		if strings.EqualFold(strings.TrimSpace(confirm), "n") {
+		// lr.read() cannot distinguish Enter from EOF, so the prompt must
+		// default to "no": only an explicit y/yes proceeds.
+		fmt.Printf("\nSelected %d core(s). Proceed? [y/N] ", len(selected))
+		confirm := strings.TrimSpace(lr.read())
+		if !strings.EqualFold(confirm, "y") && !strings.EqualFold(confirm, "yes") {
 			fmt.Println("cancelled")
 			return 0
 		}
@@ -680,18 +677,23 @@ func cmdCheck(e *env) int {
 			continue
 		}
 		if CompareVersions(ic.Version, c.Latest.Version) < 0 {
-			note := ""
-			if cs := e.settings.CoreState(c.ID); cs.Skip {
-				note = " (skipped)"
+			cs := e.settings.CoreState(c.ID)
+			if cs.Skip {
+				// Skipped cores are not actionable; report, don't count.
+				fmt.Printf("%s: %s -> %s (skipped, not actionable)\n", c.ID, ic.Version, c.Latest.Version)
 			} else if cs.PinnedVersion != "" {
-				note = fmt.Sprintf(" (pinned at %s)", cs.PinnedVersion)
-			}
-			if note == "" {
+				// A pinned core is actionable only when the directory's latest
+				// matches the pin (that is the version the user asked to stay
+				// on); otherwise it is not.
+				if versionMatches(c.Latest.Version, cs.PinnedVersion) {
+					fmt.Printf("%s: %s -> %s (pinned at %s, actionable)\n", c.ID, ic.Version, c.Latest.Version, cs.PinnedVersion)
+					outdated++
+				} else {
+					fmt.Printf("%s: %s -> %s (pinned at %s, not actionable)\n", c.ID, ic.Version, c.Latest.Version, cs.PinnedVersion)
+				}
+			} else {
 				fmt.Printf("%s: %s -> %s\n", c.ID, ic.Version, c.Latest.Version)
 				outdated++
-			} else {
-				// Pinned/skipped cores are not actionable; report, don't count.
-				fmt.Printf("%s: %s -> %s%s (not actionable)\n", c.ID, ic.Version, c.Latest.Version, note)
 			}
 		}
 	}
@@ -702,7 +704,7 @@ func cmdCheck(e *env) int {
 		}
 	}
 	if outdated == 0 {
-		fmt.Println("all installed cores up to date")
+		fmt.Println("no actionable updates")
 	} else {
 		fmt.Printf("\n%d core(s) outdated\n", outdated)
 	}

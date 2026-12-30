@@ -55,14 +55,13 @@ func LoadSettings(path, cardPath string) (*Settings, error) {
 			path = defaultSettingsName
 		}
 	}
-	// An explicit -s pointing at the card's own settings file is the same
-	// file the default would use: treat it as card-local so tokens never
-	// persist there.
+	// An explicit -s pointing anywhere inside the card is card-local: a token
+	// must never persist on removable media. This covers the card's own
+	// default settings file and any other file the user points at inside the
+	// card (e.g. a relative "-s bupdate_settings.json" resolved against cwd,
+	// or a custom name under the card root).
 	if !s.onCard && cardPath != "" {
-		cardSettings := filepath.Join(cardPath, defaultSettingsName)
-		// Compare on cleaned paths: "/card/bupdate_settings.json" and
-		// "/card/./bupdate_settings.json" are the same file.
-		if filepath.Clean(path) == filepath.Clean(cardSettings) {
+		if isPathInside(cardPath, path) {
 			s.onCard = true
 		}
 	}
@@ -107,7 +106,25 @@ func (s *Settings) Save() error {
 	}
 	data = append(data, '\n')
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	// Flush to the card before renaming: on removable/vfat media a swallowed
+	// writeback error would leave a truncated settings file that still
+	// renames into place.
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, s.path)

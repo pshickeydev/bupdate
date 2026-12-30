@@ -77,6 +77,13 @@ func (in *Installer) Install(core *Core, force bool) InstallResult {
 		res.Action, res.Details = "failed", err.Error()
 		return res
 	}
+	// Fail closed: the README promises every download is SHA-256 verified
+	// before it touches the card. An entry without a checksum must not be
+	// installed, even if the feed is trusted.
+	if core.Latest.AssetSHA256 == "" {
+		res.Action, res.Details = "failed", "inventory entry has no asset_sha256; refusing to install unverified"
+		return res
+	}
 
 	installedVersion := ""
 	if ic, ok := in.findInstalled(core.ID); ok {
@@ -495,6 +502,11 @@ func (in *Installer) Prune(core *Core, yes bool) ([]string, error) {
 	}
 	if core.Latest == nil {
 		return nil, fmt.Errorf("%s has no release in the directory", core.ID)
+	}
+	// Fail closed: prune downloads the release zip to diff against it; an
+	// entry without a checksum must not be fetched.
+	if core.Latest.AssetSHA256 == "" {
+		return nil, fmt.Errorf("%s: inventory entry has no asset_sha256; refusing to prune unverified", core.ID)
 	}
 	destDir := in.coreDir(core.ID)
 	if _, err := os.Stat(destDir); err != nil {

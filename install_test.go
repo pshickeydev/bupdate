@@ -761,6 +761,42 @@ func TestTokenNotPersistedOnCard(t *testing.T) {
 	}
 }
 
+func TestInstallRefusesUnverifiedAsset(t *testing.T) {
+	// The README promises every download is SHA-256 verified before it
+	// touches the card. An inventory entry without a checksum must fail
+	// closed, not install.
+	env := newTestEnv(t, "Tester.Core", "1.0.0", "", nil)
+	env.core.Latest.CorePath = "Tester.Core"
+	env.core.Latest.AssetSHA256 = ""
+
+	res := env.installer.Install(env.core, false)
+	if res.Action != "failed" {
+		t.Fatalf("expected failure for missing sha256, got %q (%s)", res.Action, res.Details)
+	}
+	if !strings.Contains(res.Details, "asset_sha256") {
+		t.Errorf("details = %q, want mention of asset_sha256", res.Details)
+	}
+	if _, err := os.Stat(filepath.Join(env.card.CoresDir(), "Tester.Core")); !os.IsNotExist(err) {
+		t.Error("core dir created despite unverified install")
+	}
+}
+
+func TestPruneRefusesUnverifiedAsset(t *testing.T) {
+	env := newTestEnv(t, "Tester.Core", "1.0.0", "", nil)
+	env.core.Latest.CorePath = "Tester.Core"
+	if res := env.installer.Install(env.core, false); res.Action != "installed" {
+		t.Fatalf("install: %q (%s)", res.Action, res.Details)
+	}
+	env.core.Latest.AssetSHA256 = ""
+	_, err := env.installer.Prune(env.core, true)
+	if err == nil {
+		t.Fatal("expected prune to refuse an unverified asset")
+	}
+	if !strings.Contains(err.Error(), "asset_sha256") {
+		t.Errorf("err = %q, want mention of asset_sha256", err)
+	}
+}
+
 func TestSafeCoreID(t *testing.T) {
 	for _, ok := range []string{"yank.CPS1", "alanswx.AppleIIgs", "Retro-Bub.Lynx"} {
 		if err := SafeCoreID(ok); err != nil {
@@ -834,6 +870,50 @@ func TestIsGitHubAPI(t *testing.T) {
 		if got := isGitHubAPI(c.url); got != c.want {
 			t.Errorf("isGitHubAPI(%q) = %v, want %v", c.url, got, c.want)
 		}
+	}
+}
+
+func TestRelativeSSettingsInsideCardIsCardLocal(t *testing.T) {
+	// A relative -s path that resolves inside the card must be treated as
+	// card-local: a token in it is stripped and never written back. This is
+	// the case clean-string equality missed (relative vs absolute card path).
+	cardDir := t.TempDir()
+	relSettings := "bupdate_settings.json"
+	absSettings := filepath.Join(cardDir, relSettings)
+	if err := os.WriteFile(absSettings, []byte(`{"github_token": "ghp_secret"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate cwd == cardDir so the relative path resolves onto the card.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(cardDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(cwd) })
+
+	s, err := LoadSettings(relSettings, cardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.onCard {
+		t.Error("relative -s resolving inside the card should be marked onCard")
+	}
+	if s.GitHubToken != "" {
+		t.Error("token survived load from relative -s inside the card")
+	}
+	// Save must not write the token either.
+	s.GitHubToken = "ghp_secret"
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(absSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "ghp_secret") {
+		t.Error("token written to card-local settings via relative -s")
 	}
 }
 
