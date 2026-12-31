@@ -501,7 +501,21 @@ func TestSelectEnvBuildsInstaller(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(cardDir, "cores"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	g := &globalFlags{path: cardDir}
+	// Hermetic inventory: newEnvList loads it eagerly, and the test must not
+	// depend on network access (README: tests require no network).
+	invPath := filepath.Join(t.TempDir(), "cores.json")
+	inv := Inventory{
+		SchemaVersion: 1,
+		Cores:         []Core{{ID: "Tester.Core", Name: "Test Core", Targets: []string{"gamebub_rev4"}}},
+	}
+	data, err := json.Marshal(inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := &globalFlags{path: cardDir, local: invPath}
 	e, err := newEnvList(g)
 	if err != nil {
 		t.Fatal(err)
@@ -559,6 +573,45 @@ func TestSplitVerb(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+func TestExtractRejectsSymlinkEntry(t *testing.T) {
+	// A real `zip -y` archive stores symlink entries with the Unix mode bits
+	// (S_IFLNK) in external_attr; Go's zip reader surfaces them via
+	// Mode()&ModeSymlink. Extraction must refuse such entries (a zip symlink
+	// could point anywhere and redirect writes through it).
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	fh := &zip.FileHeader{Name: "cores/X.Core/link", Method: zip.Store}
+	fh.SetMode(os.ModeSymlink | 0o777)
+	fw, err := w.CreateHeader(fh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw.Write([]byte("/etc/passwd"))
+	fh2 := &zip.FileHeader{Name: "cores/X.Core/core.json", Method: zip.Store}
+	fw2, err := w.CreateHeader(fh2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw2.Write([]byte(`{"metadata":{"id":"X.Core"}}`))
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zr.File[0].Mode()&os.ModeSymlink == 0 {
+		t.Fatal("test fixture did not produce a symlink entry")
+	}
+	dest := t.TempDir()
+	if err := extractZipFiles(zr.File, dest); err == nil {
+		t.Fatal("expected symlink rejection")
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "cores/X.Core/link")); err == nil {
+		t.Error("symlink entry was written despite rejection")
 	}
 }
 

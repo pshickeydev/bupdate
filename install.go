@@ -302,8 +302,13 @@ func extractZipFiles(files []*zip.File, destDir string) error {
 		if strings.HasPrefix(name, "..") || strings.Contains(name, ".."+string(os.PathSeparator)) || filepath.IsAbs(name) {
 			return fmt.Errorf("unsafe path in zip: %q", f.Name)
 		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink in zip: %q", f.Name)
+		// zip.File.Mode() synthesizes ModeSymlink from the Unix mode bits in
+		// external_attr (creator=Unix); entries created on DOS/Windows carry
+		// no type bits, so a mode check alone would miss real symlink entries
+		// from `zip -y`. Rejecting non-regular, non-dir files covers symlinks,
+		// devices, and fifos; dir entries are created explicitly below.
+		if mode := f.Mode(); !mode.IsDir() && !mode.IsRegular() {
+			return fmt.Errorf("unsupported non-regular file in zip: %q", f.Name)
 		}
 		target := filepath.Join(destDir, name)
 		if f.FileInfo().IsDir() {
